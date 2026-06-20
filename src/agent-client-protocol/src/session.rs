@@ -4,6 +4,9 @@ use agent_client_protocol_schema::{
     ContentBlock, ContentChunk, NewSessionRequest, NewSessionResponse, PromptRequest,
     PromptResponse, SessionModeState, SessionNotification, SessionUpdate, StopReason,
 };
+// tixim patch: surface end-of-turn token usage (see `SessionMessage::EndTurnUsage`).
+#[cfg(feature = "unstable_session_usage")]
+use agent_client_protocol_schema::Usage;
 use futures::channel::mpsc;
 use tokio::sync::oneshot;
 
@@ -518,6 +521,12 @@ pub enum SessionMessage {
     /// Use [`MatchDispatch`] to match on the message type.
     SessionMessage(Dispatch),
 
+    /// tixim patch: token usage reported at the end of a prompt turn. Emitted
+    /// just before [`StopReason`](Self::StopReason). The upstream SDK discards
+    /// `PromptResponse.usage`; this surfaces it to a prompt-drive loop.
+    #[cfg(feature = "unstable_session_usage")]
+    EndTurnUsage(Usage),
+
     /// When a prompt completes, the stop reason.
     StopReason(StopReason),
 }
@@ -565,10 +574,20 @@ where
                 PromptRequest::new(self.session_id.clone(), vec![prompt.to_string().into()]),
             )
             .on_receiving_result(async move |result| {
-                let PromptResponse { stop_reason, .. } = result?;
+                let response: PromptResponse = result?;
+
+                // tixim patch: forward end-of-turn token usage before the stop
+                // reason. The upstream SDK drops `PromptResponse.usage`; native
+                // agents (claude-code) report tokens only here, so a prompt-drive
+                // loop needs it to account their usage.
+                #[cfg(feature = "unstable_session_usage")]
+                if let Some(usage) = response.usage.clone() {
+                    // Best-effort: if the receiver is gone the turn is over anyway.
+                    let _unused = update_tx.unbounded_send(SessionMessage::EndTurnUsage(usage));
+                }
 
                 update_tx
-                    .unbounded_send(SessionMessage::StopReason(stop_reason))
+                    .unbounded_send(SessionMessage::StopReason(response.stop_reason))
                     .map_err(crate::util::internal_error)?;
 
                 Ok(())
@@ -607,6 +626,8 @@ where
                     })
                     .await
                     .otherwise_ignore()?,
+                #[cfg(feature = "unstable_session_usage")]
+                SessionMessage::EndTurnUsage(_) => {}
                 SessionMessage::StopReason(_stop_reason) => break,
             }
         }
@@ -685,6 +706,10 @@ where
                 }
                 SessionMessage::StopReason(_) => {
                     // StopReason is internal bookkeeping, not forwarded
+                }
+                #[cfg(feature = "unstable_session_usage")]
+                SessionMessage::EndTurnUsage(_) => {
+                    // Usage is internal bookkeeping, not forwarded
                 }
             }
         }
